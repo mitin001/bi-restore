@@ -256,40 +256,19 @@ def _reduce(st, method, trim):
 
 
 # ----------------------------------------------------------------------------
-# Pipeline
+# Alignment: put every fragment on one timeline (anchor start = 0)
 # ----------------------------------------------------------------------------
-def restore(paths, out_path, sr=None, ch=2, iters=1, ds=4, alpha=0.01,
-            method="trimmed", trim=0.25, min_votes=2, reference=None):
-    srs, chs = zip(*[probe(p) for p in paths])
-    sr = sr or max(srs)
-    ch = ch or max(chs)
-    print(f"[i] {len(paths)} fragments -> sr={sr} ch={ch}, align ds={ds}")
-
-    frags = [read_audio(p, sr, ch) for p in paths]
-    monos = [f.mean(axis=1) for f in frags]
-    lows = [decimate(m, ds) for m in monos]
+def align_fragments(monos, lows, sr, ds, alpha, iters, min_votes):
     sr_low = sr // ds
-
     anchor = int(np.argmax([len(m) for m in monos]))
-    print(f"[i] anchor = {paths[anchor]} ({len(monos[anchor])/sr:.1f}s)")
-
-    # Offsets live in a global frame with the anchor's start at 0. A clip's
-    # offset is LOCKED the first time it aligns confidently, so later passes
-    # only place clips that didn't overlap the anchor -- without disturbing the
-    # coherent core (re-aligning everything against the evolving estimate drifts
-    # and degrades quality).
-    est_mono = monos[anchor].copy()          # full-rate alignment reference
-    ref_low = lows[anchor].copy()            # decimated reference
-    ref_off = 0.0                            # global position of ref_mono[0]
-
+    est_mono = monos[anchor].copy()
+    ref_low = lows[anchor].copy()
+    ref_off = 0.0
     offsets = {anchor: 0.0}
-    pending = set(range(len(frags))) - {anchor}
-    est = frags[anchor].copy()
-    cov = None
+    pending = set(range(len(monos))) - {anchor}
     for it in range(iters):
         n_low = next_fast_len(len(ref_low) + int(3.0 * sr_low) + 8)
         A_low = np.fft.rfft(ref_low, n_low)
-
         newly = []
         for i in sorted(pending):
             cs_low, score, votes = consensus_offset(
@@ -297,42 +276,220 @@ def restore(paths, out_path, sr=None, ch=2, iters=1, ds=4, alpha=0.01,
             off = ref_off + cs_low * ds
             off = ref_off + refine_offset(est_mono, monos[i],
                                           off - ref_off, radius=2 * ds)
-            accept = votes >= min_votes or (it == iters - 1)
-            if accept:
+            if votes >= min_votes or it == iters - 1:
                 offsets[i] = off
                 newly.append(i)
         pending -= set(newly)
-
-        # rebuild estimate from all locked clips (offsets fixed)
-        ref_i0 = int(round(ref_off))
-        base = int(round(min(offsets.values())))
-        placed = []
-        for i, off in offsets.items():
-            oi = off - base
-            io = int(round(oi))
-            arr = frags[i] if abs(oi - io) < 1e-4 else frac_shift(frags[i], oi - io)
-            r0 = io + base - ref_i0
-            lo, hi = max(0, -r0), min(len(arr), len(est_mono) - r0)
-            if hi - lo > sr // 2:
-                g = float(np.clip(
-                    fit_gain(est_mono[r0 + lo:r0 + hi], arr[lo:hi].mean(axis=1)),
-                    -4, 4))
-            else:
-                g = 1.0
-            placed.append((io, arr * g))
-
-        total = max(s + len(a) for s, a in placed)
-        est, cov = robust_combine(placed, total, ch, method, trim)
-        est_mono = est.mean(axis=1)
-        ref_low = decimate(est_mono, ds)
-        ref_off = float(base)
-        depth = cov[cov > 0]
-        print(f"[i] iter {it}: placed {len(offsets)}/{len(frags)} clips, "
-              f"timeline {total/sr:.1f}s, covered {np.count_nonzero(cov)/sr:.1f}s "
-              f"(overlap depth: median {int(np.median(depth))}, max {depth.max()}; "
-              f"{np.count_nonzero(cov == 1)/sr:.1f}s from a single clip)")
+        if iters > 1 and pending:  # grow a reference only to catch stragglers
+            base = int(round(min(offsets.values())))
+            placed = [(int(round(offsets[i] - base)), monos[i][:, None])
+                      for i in offsets]
+            total = max(s + len(a) for s, a in placed)
+            est, _ = robust_combine(placed, total, 1, "trimmed", 0.25)
+            est_mono = est[:, 0]
+            ref_low = decimate(est_mono, ds)
+            ref_off = float(base)
         if not pending:
             break
+    return offsets, anchor
+
+
+def place_fragments(frags, offsets):
+    """Put fragments on a common timeline with sub-sample shifts. Returns list of
+    (start, stereo, mono) plus total length."""
+    base = int(round(min(offsets.values())))
+    placed = []
+    for i, off in offsets.items():
+        oi = off - base
+        io = int(round(oi))
+        st = frags[i] if abs(oi - io) < 1e-4 else frac_shift(frags[i], oi - io)
+        placed.append([io, st, st.mean(axis=1), i])
+    total = max(s + len(st) for s, st, _, _ in placed)
+    return placed, total
+
+
+def match_gains(placed, ref):
+    """Scale each fragment (polarity + level) to a common loudness given by the
+    reference, over its overlap. Modifies placed in-place."""
+    for p in placed:
+        s, st, mo, _ = p
+        seg = ref[s:s + len(mo)]
+        n = min(len(seg), len(mo))
+        if n > len(ref) // 1000 + 1:
+            g = float(np.clip(fit_gain(seg[:n], mo[:n]), -4, 4))
+        else:
+            g = 1.0
+        p[1], p[2] = st * g, mo * g
+
+
+# ----------------------------------------------------------------------------
+# Mosaic: pick the cleanest fragment per section and feather across seams
+# ----------------------------------------------------------------------------
+def onset_times(x, sr, win=1024, hop=512):
+    """Onset sample positions via spectral flux -- used as seam-hiding cut points."""
+    w = np.hanning(win)
+    frames = [np.abs(np.fft.rfft(x[i:i + win] * w))
+              for i in range(0, len(x) - win, hop)]
+    if len(frames) < 3:
+        return np.array([], dtype=int)
+    M = np.array(frames)
+    flux = np.maximum(0.0, M[1:] - M[:-1]).sum(axis=1)
+    flux /= flux.max() + EPS
+    thr = flux.mean() + 0.5 * flux.std()
+    gap = int(0.10 * sr / hop)
+    peaks, last = [], -gap
+    for t in range(1, len(flux) - 1):
+        if flux[t] > thr and flux[t] >= flux[t - 1] and flux[t] > flux[t + 1] \
+           and t - last >= gap:
+            peaks.append(t)
+            last = t
+    return (np.array(peaks) + 1) * hop
+
+
+def frame_cost_matrix(placed, ref, total, H):
+    """Per-fragment, per-frame cost = local energy of the residual against the
+    consensus reference (large for sfx/voice, moderate for hiss), plus a small
+    global bias toward fragments with a lower overall noise floor."""
+    T = (total + H - 1) // H
+    F = len(placed)
+    cost = np.full((F, T), np.inf)
+    for i, (s, _, mo, _) in enumerate(placed):
+        seg = ref[s:s + len(mo)]
+        res2 = (mo - seg) ** 2
+        fidx = (np.arange(len(mo)) + s) // H
+        fmin = fidx[0]
+        sums = np.bincount(fidx - fmin, weights=res2)
+        cnts = np.bincount(fidx - fmin)
+        valid = cnts > H * 0.5
+        fr = np.arange(fmin, fmin + len(sums))[valid]
+        cost[i, fr] = sums[valid] / cnts[valid]
+        nf = np.median(res2) if len(res2) else 0.0  # global noise-floor bias
+        cost[i, fr] += 0.25 * nf
+    return cost
+
+
+def viterbi_path(cost, penalty):
+    """Cheapest fragment per frame with a fixed penalty per switch (few, clean
+    switches instead of flip-flopping)."""
+    F, T = cost.shape
+    dp = cost[:, 0].copy()
+    back = np.zeros((F, T), dtype=np.int32)
+    idx = np.arange(F)
+    for t in range(1, T):
+        j = int(np.argmin(dp))
+        switch = dp[j] + penalty
+        stay = dp
+        use_sw = switch < stay
+        back[:, t] = np.where(use_sw, j, idx)
+        dp = cost[:, t] + np.where(use_sw, switch, stay)
+    path = np.zeros(T, dtype=np.int32)
+    path[-1] = int(np.argmin(dp))
+    for t in range(T - 1, 0, -1):
+        path[t - 1] = back[path[t], t]
+    return path
+
+
+def assemble_mosaic(placed, path, total, ch, sr, H, onsets, fade):
+    out = np.zeros((total, ch))
+    # runs of constant fragment -> segments; boundaries snapped to onsets
+    bounds = [0]
+    for t in range(1, len(path)):
+        if path[t] != path[t - 1]:
+            bounds.append(t)
+    bounds.append(len(path))
+    segs = []
+    for k in range(len(bounds) - 1):
+        f = int(path[bounds[k]])
+        s = bounds[k] * H
+        e = min(bounds[k + 1] * H, total)
+        segs.append([s, e, f])
+    # snap interior boundaries to the nearest onset within +-100ms
+    for k in range(1, len(segs)):
+        b = segs[k][0]
+        if len(onsets):
+            j = int(np.argmin(np.abs(onsets - b)))
+            if abs(onsets[j] - b) < 0.10 * sr:
+                b = int(onsets[j])
+        segs[k - 1][1] = b
+        segs[k][0] = b
+    # lay down each chosen fragment, then feather across each seam
+    for s, e, f in segs:
+        st_s, st = placed[f][0], placed[f][1]
+        a0, a1 = max(s, st_s), min(e, st_s + len(st))
+        if a1 > a0:
+            out[a0:a1] = st[a0 - st_s:a1 - st_s]
+    hl = int(fade * sr / 2)
+    for k in range(1, len(segs)):
+        b = segs[k][0]
+        p, c = segs[k - 1][2], segs[k][2]
+        if p == c:
+            continue
+        ps, pst = placed[p][0], placed[p][1]
+        cs, cst = placed[c][0], placed[c][1]
+        w0 = max(b - hl, ps, cs)
+        w1 = min(b + hl, ps + len(pst), cs + len(cst))
+        if w1 - w0 < 8:
+            continue
+        pa = pst[w0 - ps:w1 - ps]
+        ca = cst[w0 - cs:w1 - cs]
+        # local loudness match across the seam
+        rp = np.sqrt(np.mean(pa ** 2)) + EPS
+        rc = np.sqrt(np.mean(ca ** 2)) + EPS
+        ca = ca * (rp / rc)
+        t = np.linspace(0, 1, w1 - w0)[:, None]
+        out[w0:w1] = np.cos(t * np.pi / 2) * pa + np.sin(t * np.pi / 2) * ca
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Pipeline
+# ----------------------------------------------------------------------------
+def restore(paths, out_path, sr=None, ch=2, iters=1, ds=4, alpha=0.01,
+            method="select", trim=0.25, min_votes=2, switch_penalty=8.0,
+            fade=0.04, reference=None):
+    srs, chs = zip(*[probe(p) for p in paths])
+    sr = sr or max(srs)
+    ch = ch or max(chs)
+    print(f"[i] {len(paths)} fragments -> sr={sr} ch={ch}, align ds={ds}, "
+          f"method={method}")
+
+    frags = [read_audio(p, sr, ch) for p in paths]
+    monos = [f.mean(axis=1) for f in frags]
+    lows = [decimate(m, ds) for m in monos]
+
+    offsets, anchor = align_fragments(monos, lows, sr, ds, alpha, iters, min_votes)
+    print(f"[i] anchor = {paths[anchor]} ({len(monos[anchor])/sr:.1f}s), "
+          f"placed {len(offsets)}/{len(frags)} fragments")
+
+    placed, total = place_fragments(frags, offsets)
+    # consensus reference (for gain matching, costs, onsets); noisy but only used
+    # to RANK fragments and find beats, never output directly
+    ref0, cov = robust_combine([(s, mo[:, None]) for s, _, mo, _ in placed],
+                               total, 1, "trimmed", trim)
+    ref0 = ref0[:, 0]
+    match_gains(placed, ref0)
+    depth = cov[cov > 0]
+    print(f"[i] timeline {total/sr:.1f}s, covered {np.count_nonzero(cov)/sr:.1f}s "
+          f"(overlap depth: median {int(np.median(depth))}, max {int(depth.max())}; "
+          f"{np.count_nonzero(cov == 1)/sr:.1f}s single-clip)")
+
+    if method == "select":
+        ref, _ = robust_combine([(s, mo[:, None]) for s, _, mo, _ in placed],
+                                total, 1, "trimmed", trim)
+        ref = ref[:, 0]
+        H = 1024
+        cost = frame_cost_matrix(placed, ref, total, H)
+        finite = cost[np.isfinite(cost)]
+        pen = switch_penalty * float(np.median(finite)) if finite.size else 1.0
+        path = viterbi_path(cost, pen)
+        onsets = onset_times(ref, sr)
+        nsw = int(np.sum(path[1:] != path[:-1]))
+        print(f"[i] mosaic: {nsw} seams across {len(set(path.tolist()))} fragments, "
+              f"{len(onsets)} onsets, fade {int(fade*1000)}ms")
+        est = assemble_mosaic(placed, path, total, ch, sr, H, onsets, fade)
+    else:
+        est, _ = robust_combine([(s, st) for s, st, _, _ in placed],
+                                total, ch, method, trim)
 
     write_audio(out_path, est, sr)
     print(f"[✓] wrote {out_path}  ({total/sr:.1f}s, sr={sr}, ch={ch})")
@@ -377,11 +534,17 @@ def main():
                          "usually hurts -- leave at 1 unless coverage is poor")
     ap.add_argument("--ds", type=int, default=4, help="decimation for alignment")
     ap.add_argument("--alpha", type=float, default=0.01, help="whitening reg")
-    ap.add_argument("--method", choices=["trimmed", "median", "mean"],
-                    default="trimmed")
+    ap.add_argument("--method", choices=["select", "trimmed", "median", "mean"],
+                    default="select",
+                    help="select = best-fragment mosaic (cleanest per section, "
+                         "feathered at beats); others average across fragments")
     ap.add_argument("--trim", type=float, default=0.25)
     ap.add_argument("--min-votes", type=int, default=2,
                     help="consensus votes needed to seed a clip on iter 0")
+    ap.add_argument("--switch-penalty", type=float, default=8.0,
+                    help="mosaic: higher -> fewer fragment switches / seams")
+    ap.add_argument("--fade", type=float, default=0.04,
+                    help="mosaic: crossfade length in seconds")
     args = ap.parse_args()
 
     paths = sorted(glob.glob(args.clips))
@@ -389,7 +552,8 @@ def main():
         sys.exit(f"no files matched {args.clips!r}")
     restore(paths, args.out, sr=args.sr, ch=args.channels, iters=args.iters,
             ds=args.ds, alpha=args.alpha, method=args.method, trim=args.trim,
-            min_votes=args.min_votes, reference=args.reference)
+            min_votes=args.min_votes, switch_penalty=args.switch_penalty,
+            fade=args.fade, reference=args.reference)
 
 
 if __name__ == "__main__":
