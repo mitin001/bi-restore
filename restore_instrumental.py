@@ -346,26 +346,57 @@ def onset_times(x, sr, win=1024, hop=512):
     return (np.array(peaks) + 1) * hop
 
 
-def frame_cost_matrix(placed, ref, total, H):
-    """Per-fragment, per-frame cost = local energy of the residual against the
-    consensus reference (large for sfx/voice, moderate for hiss), plus a small
-    global bias toward fragments with a lower overall noise floor."""
+def band_matrix(win, sr, nbands):
+    """Row-normalized matrix mapping rfft bins to log-spaced bands (averaging)."""
+    freqs = np.fft.rfftfreq(win, 1 / sr)
+    edges = np.logspace(np.log10(40), np.log10(sr / 2), nbands + 1)
+    B = np.zeros((nbands, len(freqs)))
+    for b in range(nbands):
+        sel = (freqs >= edges[b]) & (freqs < edges[b + 1])
+        if sel.any():
+            B[b, sel] = 1.0 / sel.sum()
+    return B
+
+
+def stft_bands(x, start, total, H, win, Bmat):
+    """Log-band magnitude spectrogram of x placed at global sample `start`, on the
+    GLOBAL frame grid (so frames line up across fragments). Returns (f0, L)."""
+    f0 = -(-max(start, 0) // H)                    # first global frame fully inside
+    off = f0 * H - start
+    if off < 0 or len(x) - off < win:
+        return 0, np.zeros((0, Bmat.shape[0]))
+    view = np.lib.stride_tricks.sliding_window_view(x, win)[off::H]
+    nfr = min(len(view), (total - f0 * H) // H)
+    if nfr <= 0:
+        return 0, np.zeros((0, Bmat.shape[0]))
+    frames = view[:nfr] * np.hanning(win)
+    mag = np.abs(np.fft.rfft(frames, axis=1))
+    return f0, np.log1p(mag @ Bmat.T)
+
+
+def spectral_cost(placed, total, sr, H=1024, win=2048, nbands=64):
+    """EQ-invariant per-fragment/per-frame contamination cost. Compares each
+    fragment's band spectrum to the time-varying consensus across fragments after
+    removing its own stationary EQ offset, so only idiosyncratic bursts (sfx,
+    voice residue) are penalized -- not EQ differences or shared music."""
+    Bmat = band_matrix(win, sr, nbands)
     T = (total + H - 1) // H
     F = len(placed)
-    cost = np.full((F, T), np.inf)
+    L = np.full((F, T, nbands), np.nan)
     for i, (s, _, mo, _) in enumerate(placed):
-        seg = ref[s:s + len(mo)]
-        res2 = (mo - seg) ** 2
-        fidx = (np.arange(len(mo)) + s) // H
-        fmin = fidx[0]
-        sums = np.bincount(fidx - fmin, weights=res2)
-        cnts = np.bincount(fidx - fmin)
-        valid = cnts > H * 0.5
-        fr = np.arange(fmin, fmin + len(sums))[valid]
-        cost[i, fr] = sums[valid] / cnts[valid]
-        nf = np.median(res2) if len(res2) else 0.0  # global noise-floor bias
-        cost[i, fr] += 0.25 * nf
-    return cost
+        f0, li = stft_bands(mo, s, total, H, win, Bmat)
+        if len(li):
+            L[i, f0:f0 + len(li)] = li
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        M = np.nanmedian(L, axis=0)                 # consensus spectrum [T, B]
+        diff = L - M[None]
+        offset = np.nanmedian(diff, axis=1)         # per-fragment EQ bias [F, B]
+        excess = np.maximum(0.0, diff - offset[:, None, :])
+        cost = np.nansum(excess, axis=2)            # [F, T]
+    covered = ~np.isnan(L[:, :, 0])
+    cost[~covered] = np.inf
+    return cost, H
 
 
 def viterbi_path(cost, penalty):
@@ -445,7 +476,7 @@ def assemble_mosaic(placed, path, total, ch, sr, H, onsets, fade):
 # Pipeline
 # ----------------------------------------------------------------------------
 def restore(paths, out_path, sr=None, ch=2, iters=1, ds=4, alpha=0.01,
-            method="select", trim=0.25, min_votes=2, switch_penalty=8.0,
+            method="select", trim=0.25, min_votes=2, switch_penalty=1000.0,
             fade=0.04, reference=None):
     srs, chs = zip(*[probe(p) for p in paths])
     sr = sr or max(srs)
@@ -477,8 +508,7 @@ def restore(paths, out_path, sr=None, ch=2, iters=1, ds=4, alpha=0.01,
         ref, _ = robust_combine([(s, mo[:, None]) for s, _, mo, _ in placed],
                                 total, 1, "trimmed", trim)
         ref = ref[:, 0]
-        H = 1024
-        cost = frame_cost_matrix(placed, ref, total, H)
+        cost, H = spectral_cost(placed, total, sr)
         finite = cost[np.isfinite(cost)]
         pen = switch_penalty * float(np.median(finite)) if finite.size else 1.0
         path = viterbi_path(cost, pen)
@@ -516,8 +546,18 @@ def score_against(restored_path, reference_path, sr, ch, alpha, ds=4):
     c = c * fit_gain(r, c)
     corr = float(np.corrcoef(r, c)[0, 1])
     snr = 10 * np.log10((np.sum(r ** 2) + EPS) / (np.sum((r - c) ** 2) + EPS))
-    print(f"[score] vs {reference_path}: corr={corr:.4f}  SNR={snr:.2f} dB  "
-          f"(overlap {(a1 - a0) / sr:.1f}s at +{off / sr:.3f}s)")
+
+    def logspec(x, win=2048, hop=1024):
+        w = np.hanning(win)
+        fr = np.array([np.abs(np.fft.rfft(x[i:i + win] * w))
+                       for i in range(0, len(x) - win, hop)])
+        return np.log1p(fr)
+    S1, S2 = logspec(r), logspec(c)
+    m = min(len(S1), len(S2))
+    spec = float(np.corrcoef(S1[:m].ravel(), S2[:m].ravel())[0, 1])
+    print(f"[score] vs {reference_path}: spec-corr={spec:.3f} (EQ-robust, "
+          f"perceptual)  wav-corr={corr:.3f}  SNR={snr:.2f} dB  "
+          f"(overlap {(a1 - a0) / sr:.1f}s)")
 
 
 def main():
@@ -541,8 +581,11 @@ def main():
     ap.add_argument("--trim", type=float, default=0.25)
     ap.add_argument("--min-votes", type=int, default=2,
                     help="consensus votes needed to seed a clip on iter 0")
-    ap.add_argument("--switch-penalty", type=float, default=8.0,
-                    help="mosaic: higher -> fewer fragment switches / seams")
+    ap.add_argument("--switch-penalty", type=float, default=1000.0,
+                    help="mosaic: switch cost in units of median frame cost; "
+                         "higher -> fewer, cleaner seams (a switch must save more "
+                         "contamination than it costs). Each seam risks a small "
+                         "tonal/phase jump, so few long clean fragments win")
     ap.add_argument("--fade", type=float, default=0.04,
                     help="mosaic: crossfade length in seconds")
     args = ap.parse_args()
