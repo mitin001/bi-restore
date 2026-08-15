@@ -211,6 +211,70 @@ def refine_offset(ref, clip, off, radius):
     return float(gi + d)
 
 
+SPEC_WIN, SPEC_HOP = 1024, 256
+
+
+def spec_features(x, sr, nbands=48):
+    """Per-frame, EQ-normalized log-band spectral features. Removing each frame's
+    mean band level makes the features invariant to the per-broadcast EQ/level
+    that cripples waveform correlation, exposing the shared music."""
+    if len(x) < SPEC_WIN:
+        return np.zeros((0, nbands))
+    Bmat = band_matrix(SPEC_WIN, sr, nbands)
+    v = np.lib.stride_tricks.sliding_window_view(x, SPEC_WIN)[::SPEC_HOP]
+    mag = np.abs(np.fft.rfft(v * np.hanning(SPEC_WIN), axis=1))
+    L = np.log1p(mag @ Bmat.T)
+    L -= L.mean(axis=1, keepdims=True)
+    L /= np.linalg.norm(L, axis=1, keepdims=True) + EPS
+    return L
+
+
+def spec_align(Fr, clip, sr, cur_off):
+    """EQ-robust gross offset of clip within a reference (given the reference's
+    features Fr). Cross-correlates band features via FFT and returns
+    (candidate_off, candidate_fit, current_fit) in full-rate-ish low samples,
+    where fit is the mean per-frame cosine similarity over the overlap."""
+    Fc = spec_features(clip, sr)
+    Tr, Tc = len(Fr), len(Fc)
+    if Tr == 0 or Tc == 0:
+        return None, -1.0, -1.0
+    L = 1
+    while L < Tr + Tc:
+        L <<= 1
+    corr = np.zeros(Tr + Tc - 1)
+    Fcr = Fc[::-1]
+    for b in range(Fr.shape[1]):
+        corr += np.fft.irfft(np.fft.rfft(Fr[:, b], L) *
+                             np.fft.rfft(Fcr[:, b], L), L)[:Tr + Tc - 1]
+    startframe = int(np.argmax(corr)) - (Tc - 1)
+
+    def fit(off_low):
+        sf = int(round(off_low / SPEC_HOP))
+        a0, a1 = max(0, sf), min(Tr, sf + Tc)
+        if a1 - a0 < 3:
+            return -1.0
+        return float(np.mean(np.sum(Fr[a0:a1] * Fc[a0 - sf:a1 - sf], axis=1)))
+
+    cand = startframe * SPEC_HOP
+    return cand, fit(cand), fit(cur_off)
+
+
+def overlap_corr(ref, off, clip):
+    """Normalized correlation of clip against ref over their overlap at offset
+    `off` (clip-start relative to ref-start). Used to compare rival offsets: the
+    true offset scores highest even though EQ/phase differences keep it modest."""
+    gi = int(round(off))
+    a0, a1 = max(0, gi), min(len(ref), gi + len(clip))
+    if a1 - a0 < len(ref) // 1000 + 1:
+        return -1.0
+    r = ref[a0:a1]
+    c = clip[a0 - gi:a1 - gi]
+    rn, cn = np.linalg.norm(r), np.linalg.norm(c)
+    if rn < EPS or cn < EPS:
+        return -1.0
+    return float(np.dot(r, c) / (rn * cn))
+
+
 # ----------------------------------------------------------------------------
 # Robust combine (memory-bounded, per-sample across fragments)
 # ----------------------------------------------------------------------------
@@ -262,36 +326,61 @@ def _reduce(st, method, trim):
 def align_fragments(monos, lows, sr, ds, alpha, iters, min_votes):
     sr_low = sr // ds
     anchor = int(np.argmax([len(m) for m in monos]))
-    est_mono = monos[anchor].copy()
-    ref_low = lows[anchor].copy()
-    ref_off = 0.0
     offsets = {anchor: 0.0}
-    pending = set(range(len(monos))) - {anchor}
-    for it in range(iters):
-        n_low = next_fast_len(len(ref_low) + int(3.0 * sr_low) + 8)
-        A_low = np.fft.rfft(ref_low, n_low)
-        newly = []
-        for i in sorted(pending):
-            cs_low, score, votes = consensus_offset(
-                A_low, len(ref_low), lows[i], n_low, sr_low, alpha)
-            off = ref_off + cs_low * ds
-            off = ref_off + refine_offset(est_mono, monos[i],
-                                          off - ref_off, radius=2 * ds)
-            if votes >= min_votes or it == iters - 1:
-                offsets[i] = off
-                newly.append(i)
-        pending -= set(newly)
-        if iters > 1 and pending:  # grow a reference only to catch stragglers
-            base = int(round(min(offsets.values())))
-            placed = [(int(round(offsets[i] - base)), monos[i][:, None])
-                      for i in offsets]
-            total = max(s + len(a) for s, a in placed)
-            est, _ = robust_combine(placed, total, 1, "trimmed", 0.25)
-            est_mono = est[:, 0]
-            ref_low = decimate(est_mono, ds)
-            ref_off = float(base)
-        if not pending:
+
+    # --- Pass 1: star-align every fragment to the anchor -------------------
+    ref_low = lows[anchor]
+    n_low = next_fast_len(len(ref_low) + int(3.0 * sr_low) + 8)
+    A_low = np.fft.rfft(ref_low, n_low)
+    for i in range(len(monos)):
+        if i == anchor:
+            continue
+        cs_low, _, _ = consensus_offset(A_low, len(ref_low), lows[i],
+                                        n_low, sr_low, alpha)
+        offsets[i] = refine_offset(monos[anchor], monos[i],
+                                   cs_low * ds, radius=2 * ds)
+
+    # --- Passes 2..: re-align against a LEAVE-ONE-OUT consensus -------------
+    # The anchor is only ~2/3 of the track, so a clip overlapping it partially
+    # can lock onto a repeated section of the music (a confident but wrong
+    # offset). Re-correlating against the full consensus disambiguates the
+    # repeat -- but only if the clip is EXCLUDED from that consensus: otherwise
+    # a misplaced clip correlates with its own contribution and its wrong offset
+    # is self-reinforcing. So for each clip we rebuild the consensus without it
+    # (cheaply, at the decimated rate) and move it only if a different offset
+    # fits the others strictly better. This corrects gross misplacements without
+    # disturbing good ones.
+    for _ in range(max(1, iters)):
+        base = int(round(min(offsets.values())))
+        changed = 0
+        for i in range(len(monos)):
+            if i == anchor:                       # anchor fixes the timeline
+                continue
+            loo = [(int(round((offsets[j] - base) / ds)), lows[j][:, None])
+                   for j in offsets if j != i]
+            tl = max(s + len(a) for s, a in loo)
+            estL = robust_combine(loo, tl, 1, "trimmed", 0.25)[0][:, 0]
+            Fr = spec_features(estL, sr_low)
+            cur_low = (offsets[i] - base) / ds
+            cand, cand_fit, cur_fit = spec_align(Fr, lows[i], sr_low, cur_low)
+            # relocate only for a genuine move that fits the others clearly better
+            if cand is not None and cand_fit > cur_fit + 0.02 \
+                    and abs(cand - cur_low) > 0.3 * sr_low:
+                offsets[i] = base + cand * ds
+                changed += 1
+        if not changed:
             break
+
+    # --- Final full-rate sub-sample refine against the full consensus ------
+    base = int(round(min(offsets.values())))
+    placed = [(int(round(offsets[i] - base)), monos[i][:, None]) for i in offsets]
+    total = max(s + len(a) for s, a in placed)
+    est_mono = robust_combine(placed, total, 1, "trimmed", 0.25)[0][:, 0]
+    for i in offsets:
+        if i == anchor:
+            continue
+        offsets[i] = base + refine_offset(est_mono, monos[i],
+                                          offsets[i] - base, radius=2 * ds)
     return offsets, anchor
 
 
@@ -321,6 +410,39 @@ def match_gains(placed, ref):
         else:
             g = 1.0
         p[1], p[2] = st * g, mo * g
+
+
+def loudness_env(x, sr, win_s=0.4):
+    """Slow RMS envelope (moving average of power). The window is long enough to
+    track level/compression differences between broadcasts without following
+    individual transients, so correcting to it fixes loudness drift, not punch."""
+    w = max(1, int(win_s * sr))
+    p = np.abs(x) ** 2
+    c = np.concatenate([[0.0], np.cumsum(p)])
+    ma = (c[w:] - c[:-w]) / w
+    env = np.sqrt(np.maximum(ma, 0.0))
+    if len(env) < len(x):                       # pad to length, edges held
+        head = (len(x) - len(env)) // 2
+        env = np.concatenate([np.full(head, env[0] if len(env) else 0.0), env,
+                              np.full(len(x) - len(env) - head,
+                                      env[-1] if len(env) else 0.0)])
+    return env + EPS
+
+
+def match_loudness(placed, total, sr, clip_db=6.0):
+    """Give every fragment the same time-varying loudness as the cross-fragment
+    consensus envelope. Since all fragments then track one shared loudness curve,
+    each mosaic segment automatically starts and ends at the same loudness as its
+    neighbors -- no jump at the seams -- while the music's real dynamics (the
+    consensus) are preserved. Gain is slow and clipped to +-clip_db."""
+    envs = [loudness_env(mo, sr) for _, _, mo, _ in placed]
+    R_env = robust_combine([(s, e[:, None]) for (s, _, _, _), e
+                            in zip(placed, envs)], total, 1, "median", 0.0)[0][:, 0]
+    lo, hi = 10 ** (-clip_db / 20), 10 ** (clip_db / 20)
+    for p, env in zip(placed, envs):
+        s = p[0]
+        g = np.clip((R_env[s:s + len(env)] + EPS) / env, lo, hi)
+        p[1], p[2] = p[1] * g[:, None], p[2] * g
 
 
 # ----------------------------------------------------------------------------
@@ -528,7 +650,7 @@ def write_mosaic_txt(txt_path, segs, placed, paths, sr, hq, H):
 # ----------------------------------------------------------------------------
 # Pipeline
 # ----------------------------------------------------------------------------
-def restore(paths, out_path, sr=None, ch=2, iters=1, ds=4, alpha=0.01,
+def restore(paths, out_path, sr=None, ch=2, iters=2, ds=4, alpha=0.01,
             method="select", trim=0.25, min_votes=2, switch_penalty=1000.0,
             fade=0.04, reference=None):
     srs, chs = zip(*[probe(p) for p in paths])
@@ -552,6 +674,7 @@ def restore(paths, out_path, sr=None, ch=2, iters=1, ds=4, alpha=0.01,
                                total, 1, "trimmed", trim)
     ref0 = ref0[:, 0]
     match_gains(placed, ref0)
+    match_loudness(placed, total, sr)
     depth = cov[cov > 0]
     print(f"[i] timeline {total/sr:.1f}s, covered {np.count_nonzero(cov)/sr:.1f}s "
           f"(overlap depth: median {int(np.median(depth))}, max {int(depth.max())}; "
@@ -633,10 +756,11 @@ def main():
     ap.add_argument("--reference", help="optional original wav to score against")
     ap.add_argument("--sr", type=int, help="target sample rate (default max input)")
     ap.add_argument("--channels", type=int, default=2)
-    ap.add_argument("--iters", type=int, default=1,
-                    help="alignment passes; >1 tries to place fragments that "
-                         "miss the anchor, but re-aligning to the noisy estimate "
-                         "usually hurts -- leave at 1 unless coverage is poor")
+    ap.add_argument("--iters", type=int, default=2,
+                    help="leave-one-out re-alignment passes: after the star "
+                         "align, each clip is re-checked against a consensus that "
+                         "excludes it (EQ-robust spectral match) to correct clips "
+                         "misplaced on repeats. Passes stop early once stable")
     ap.add_argument("--ds", type=int, default=4, help="decimation for alignment")
     ap.add_argument("--alpha", type=float, default=0.01, help="whitening reg")
     ap.add_argument("--method", choices=["select", "trimmed", "median", "mean"],
