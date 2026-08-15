@@ -43,6 +43,7 @@ Usage
 
 import argparse
 import glob
+import os
 import subprocess
 import sys
 import warnings
@@ -374,6 +375,40 @@ def stft_bands(x, start, total, H, win, Bmat):
     return f0, np.log1p(mag @ Bmat.T)
 
 
+def read_regions(txt_path):
+    """Parse a sidecar '.txt' of user-approved (HQ) regions: whitespace-separated
+    'start_sec  end_sec  [comment]' per line. Missing file -> no HQ regions."""
+    if not os.path.exists(txt_path):
+        return []
+    regs = []
+    with open(txt_path) as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    a, b = float(parts[0]), float(parts[1])
+                except ValueError:
+                    continue
+                if b > a:
+                    regs.append((a, b))
+    return regs
+
+
+def hq_mask(placed, paths, sr, H, T, cost):
+    """Boolean [F, T]: frame t of fragment f falls inside a user-approved (HQ)
+    region for that fragment. Regions are given in fragment-local seconds; map
+    them onto the global frame grid via the fragment's placement start."""
+    mask = np.zeros((T,), dtype=bool)[None].repeat(len(placed), 0)
+    for f, (s, _, _, i) in enumerate(placed):
+        for a, b in read_regions(paths[i][:-4] + ".txt"):
+            t0 = max(int(np.ceil((s + a * sr) / H)), 0)
+            t1 = min(int((s + b * sr) // H), T)
+            if t1 > t0:
+                mask[f, t0:t1] = True
+    mask &= np.isfinite(cost)          # can't use a frame the fragment can't cover
+    return mask
+
+
 def spectral_cost(placed, total, sr, H=1024, win=2048, nbands=64):
     """EQ-invariant per-fragment/per-frame contamination cost. Compares each
     fragment's band spectrum to the time-varying consensus across fragments after
@@ -469,7 +504,25 @@ def assemble_mosaic(placed, path, total, ch, sr, H, onsets, fade):
         ca = ca * (rp / rc)
         t = np.linspace(0, 1, w1 - w0)[:, None]
         out[w0:w1] = np.cos(t * np.pi / 2) * pa + np.sin(t * np.pi / 2) * ca
-    return out
+    return out, segs
+
+
+def write_mosaic_txt(txt_path, segs, placed, paths, sr, hq, H):
+    """Sidecar describing the mosaic: one row per output segment as
+    'out_start  out_end  <wav>[local_a-local_b s] POOL', where POOL is HQ if the
+    segment came from a user-approved region, else LQ."""
+    rows = []
+    for s, e, f in segs:
+        st_start, idx = placed[f][0], placed[f][3]
+        name = os.path.basename(paths[idx])
+        la, lb = (s - st_start) / sr, (e - st_start) / sr
+        t0, t1 = max(0, s // H), min(hq.shape[1], -(-e // H))
+        pool = "HQ" if t1 > t0 and hq[f, t0:t1].mean() >= 0.5 else "LQ"
+        rows.append(f"{s / sr:.6f}\t{e / sr:.6f}\t"
+                    f"{name}[{la:.3f}-{lb:.3f}s] {pool}")
+    with open(txt_path, "w") as fh:
+        fh.write("\n".join(rows) + "\n")
+    return rows
 
 
 # ----------------------------------------------------------------------------
@@ -509,14 +562,26 @@ def restore(paths, out_path, sr=None, ch=2, iters=1, ds=4, alpha=0.01,
                                 total, 1, "trimmed", trim)
         ref = ref[:, 0]
         cost, H = spectral_cost(placed, total, sr)
+        # HQ-first: where a user-approved region covers a frame, forbid every
+        # fragment that isn't approved there, so vetted audio always wins and we
+        # only fall back to the LQ pool where no HQ fragment reaches.
+        hq = hq_mask(placed, paths, sr, H, cost.shape[1], cost)
+        any_hq = hq.any(axis=0)
+        cost = np.where((~hq) & any_hq[None, :], np.inf, cost)
         finite = cost[np.isfinite(cost)]
         pen = switch_penalty * float(np.median(finite)) if finite.size else 1.0
         path = viterbi_path(cost, pen)
         onsets = onset_times(ref, sr)
         nsw = int(np.sum(path[1:] != path[:-1]))
         print(f"[i] mosaic: {nsw} seams across {len(set(path.tolist()))} fragments, "
-              f"{len(onsets)} onsets, fade {int(fade*1000)}ms")
-        est = assemble_mosaic(placed, path, total, ch, sr, H, onsets, fade)
+              f"{len(onsets)} onsets, fade {int(fade*1000)}ms; "
+              f"HQ-covered {np.count_nonzero(any_hq)*H/sr:.1f}s of {total/sr:.1f}s")
+        est, segs = assemble_mosaic(placed, path, total, ch, sr, H, onsets, fade)
+        txt_path = os.path.splitext(out_path)[0] + ".txt"
+        rows = write_mosaic_txt(txt_path, segs, placed, paths, sr, hq, H)
+        nhq = sum(1 for r in rows if r.endswith("HQ"))
+        print(f"[✓] wrote {txt_path}  ({len(rows)} segments, {nhq} HQ / "
+              f"{len(rows) - nhq} LQ)")
     else:
         est, _ = robust_combine([(s, st) for s, st, _, _ in placed],
                                 total, ch, method, trim)
