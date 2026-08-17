@@ -7,6 +7,7 @@
 [ННФ]: https://web.archive.org/web/20121017004105/http://nnf.tnt-online.ru/video.html
 [ufosex/016-00_29.mp3]: https://writecomments.com/nnfbi/ufosex/016-00_29.mp3
 [ufosex/016-00_29.txt]: https://writecomments.com/nnfbi/ufosex/016-00_29.txt
+[links.txt]: ./links.txt
 
 ## Step 1: get the audio of the relevant broadcasts
 
