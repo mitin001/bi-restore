@@ -5,7 +5,7 @@
 [Необъяснимо, но факт]: https://web.archive.org/web/20121017004105/http://nnf.tnt-online.ru/video.html
 [НЛО: секс-миссия]: https://web.archive.org/web/20140309043420/http://nnf.tnt-online.ru/s01e16
 [ННФ]: https://web.archive.org/web/20121017004105/http://nnf.tnt-online.ru/video.html
-[ufosex/016-00_29.wav]: https://writecomments.com/nnfbi/ufosex/016-00_29.wav
+[ufosex/016-00_29.mp3]: https://writecomments.com/nnfbi/ufosex/016-00_29.mp3
 [ufosex/016-00_29.txt]: https://writecomments.com/nnfbi/ufosex/016-00_29.txt
 
 ## Step 1: get the audio of the relevant broadcasts
@@ -25,7 +25,7 @@ This produces 001.hn.wav (high-quality nonvocal stem of episode 1), etc.
 ## Step 3: split each episode into relevant fragments
 
 The prolog of episode 16 ([НЛО: секс-миссия]) begins at 29s with a BI of interest
-(codenamed ufosex), so we save it as [ufosex/016-00_29.wav].
+(codenamed ufosex), so we save it as [ufosex/016-00_29.mp3].
 
 Similarly for all other BIs, grouped by their codenames and listed at https://writecomments.com/nnfbi
 
@@ -50,7 +50,7 @@ then select Spectrogram. The following spectrogram settings work well when we zo
 Most fragments will be partially or completely damaged by heavy voiceover, noise, SFX, etc.
 We need to identify the minimally-damaged sections of each fragment, i.e., HQ sections.
 
-For [ufosex/016-00_29.wav], the HQ segments are listed in [ufosex/016-00_29.txt].
+For [ufosex/016-00_29.mp3], the HQ segments are listed in [ufosex/016-00_29.txt].
 Similarly for all other fragments that have HQ sections.
 
 A convenient way to label a section is to open the fragment in Audacity,
@@ -69,3 +69,5 @@ python3 restore_instrumental.py --clips 'ufosex/*.wav' --out ufosex.wav
 restore_instrumental.py will align the fragments and stitch them together,
 with preference given to HQ segments (it automatically looks for a .txt file
 for each .wav file to look for segments deemed HQ).
+
+If you've been saving your fragments as .mp3, convert them to .wav first.
