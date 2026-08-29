@@ -55,3 +55,6 @@ python3 combine.py ufosex -o ufosex.wav
 combine.py will align the fragments and stitch them together.
 
 If you've been saving your fragments as .mp3, convert them to .wav first.
+
+combine.py also generates an .lof file you can open in Audacity to see which tracks have been used in the reconstruction
+and at which positions. This is useful to identify tracks that only contribute noise and need to be trimmed/completely excluded.

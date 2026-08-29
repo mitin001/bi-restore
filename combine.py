@@ -218,6 +218,19 @@ def fuse_channel(specs, scale, fvalid, ref_i):
     return out
 
 
+def write_lof(path, wavs, valids):
+    """Write a .lof list of each take with its offset on the output timeline.
+
+    A take's offset is the time of its first sample valid on the reference
+    timeline; the backbone (valid throughout) starts at 0.
+    """
+    with open(path, "w") as f:
+        for w, v in zip(wavs, valids):
+            offset = int(np.argmax(v)) / SR
+            f.write(f'file "{os.path.abspath(w)}" offset {offset:.9f}\n')
+    print(f"wrote {path}  ({len(wavs)} takes)")
+
+
 def demucs_cleanup(fused_path, out_path):
     """Separate with Demucs and keep the instrumental stem.
 
@@ -318,6 +331,8 @@ def main():
          "-ac", str(CHANNELS), "-i", "-", "-c:a", BITFMT, fused_path],
         input=out.tobytes(), check=True)
     print(f"fused {fused_path}  ({N / SR:.2f} s, {CHANNELS} ch)")
+
+    write_lof(os.path.splitext(args.output)[0] + ".lof", args.wavs, valids)
 
     print("cleanup: demucs")
     if demucs_cleanup(fused_path, args.output):
